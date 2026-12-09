@@ -24,6 +24,20 @@ use tokio::sync::Mutex;
 /// 托管实例的 WebUI 用户名；密码每次生成后只写入哈希。
 const WEBUI_USERNAME: &str = "admin";
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 随安装包分发的 qBittorrent 版本，需与 `scripts/fetch-sidecars.mjs`
+/// 的 `QBT_VERSION` 保持一致。
+pub const BUNDLED_VERSION: &str = "5.3.0";
+
+/// 内置实例的默认队列配置。qBittorrent 默认是 3/3/5，这里改成 10 个
+/// 同时下载、5 个同时上传；总活动数必须不小于两者之和，否则会先被
+/// `MaxActiveTorrents` 卡住。
+const DEFAULT_QUEUE_SETTINGS: &[(&str, &str)] = &[
+    ("Session\\QueueingSystemEnabled", "true"),
+    ("Session\\MaxActiveDownloads", "10"),
+    ("Session\\MaxActiveUploads", "5"),
+    ("Session\\MaxActiveTorrents", "15"),
+];
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -149,10 +163,11 @@ async fn start(data_root: &Path, save_path: Option<&str>) -> Result<Running> {
     }
     // 内置实例只需要 WebUI，不需要主窗口。qBittorrent 支持最小化启动，
     // 先让 Qt 从最小化状态创建窗口，再由 hide 线程隐藏，避免启动闪窗。
-    if let Err(error) = ensure_start_minimized(&config_file) {
+    // 同时在这里补齐托管默认值（关闭自动更新检查、队列并发数）。
+    if let Err(error) = ensure_managed_preferences(&config_file) {
         crate::paths::append_log(
             data_root,
-            &format!("写入 qBittorrent 最小化启动设置失败：{error:#}"),
+            &format!("写入 qBittorrent 托管设置失败：{error:#}"),
         );
     }
 
@@ -280,38 +295,32 @@ async fn wait_ready(child: &mut Child, port: u16) -> Result<()> {
     }
 }
 
-/// 首次启动时写入托管配置，保证 WebUI 开启、只监听本机。
-/// 保证已有托管配置也带 `StartMinimized=true`，同时保留用户改过的其它项。
-fn ensure_start_minimized(path: &Path) -> Result<()> {
+/// 每次启动前补齐托管配置。
+///
+/// 以下两项是 KanFanOS 的托管行为，始终覆盖：
+/// - `StartMinimized=true`：隐藏 qBittorrent 主窗口。
+/// - `Advanced\updateCheck=false`：关闭 qBittorrent 自带的程序更新检查。
+///   它只会在 GUI 里弹确认框，窗口被隐藏时用户无法操作；手动入口放在
+///   KanFanOS 设置页。
+///
+/// 队列并发数只在用户没有显式设置时补默认值，保证升级安装能拿到新的
+/// 10/5 默认值，又不会覆盖用户在 WebUI 里改过的配置。
+fn ensure_managed_preferences(path: &Path) -> Result<()> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("读取 qBittorrent 配置失败：{}", path.display()))?;
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
 
-    let preference_header = lines
-        .iter()
-        .position(|line| line.trim().eq_ignore_ascii_case("[Preferences]"));
+    set_ini_value(&mut lines, "Preferences", "StartMinimized", "true", true);
+    set_ini_value(
+        &mut lines,
+        "Preferences",
+        "Advanced\\updateCheck",
+        "false",
+        true,
+    );
 
-    if let Some(index) = preference_header {
-        let section_end = lines[index + 1..]
-            .iter()
-            .position(|line| line.trim_start().starts_with('['))
-            .map(|offset| index + 1 + offset)
-            .unwrap_or(lines.len());
-
-        let existing = (index + 1..section_end).find(|line_index| {
-            lines[*line_index]
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("startminimized=")
-        });
-
-        match existing {
-            Some(line_index) => lines[line_index] = "StartMinimized=true".to_string(),
-            None => lines.insert(index + 1, "StartMinimized=true".to_string()),
-        }
-    } else {
-        lines.push("[Preferences]".to_string());
-        lines.push("StartMinimized=true".to_string());
+    for &(key, value) in DEFAULT_QUEUE_SETTINGS {
+        set_ini_value(&mut lines, "BitTorrent", key, value, false);
     }
 
     let mut output = lines.join("\n");
@@ -320,14 +329,64 @@ fn ensure_start_minimized(path: &Path) -> Result<()> {
         .with_context(|| format!("写入 qBittorrent 配置失败：{}", path.display()))
 }
 
+/// 在指定 INI 段里设置一个键。段或键不存在时追加；`overwrite` 为 false
+/// 时保留已有值，只补缺失项。
+fn set_ini_value(
+    lines: &mut Vec<String>,
+    section: &str,
+    key: &str,
+    value: &str,
+    overwrite: bool,
+) {
+    let header = format!("[{section}]");
+    let Some(index) = lines
+        .iter()
+        .position(|line| line.trim().eq_ignore_ascii_case(&header))
+    else {
+        lines.push(header);
+        lines.push(format!("{key}={value}"));
+        return;
+    };
+
+    let section_end = lines[index + 1..]
+        .iter()
+        .position(|line| line.trim_start().starts_with('['))
+        .map(|offset| index + 1 + offset)
+        .unwrap_or(lines.len());
+
+    let existing = (index + 1..section_end).find(|line_index| {
+        lines[*line_index]
+            .split_once('=')
+            .map(|(candidate, _)| candidate.trim().eq_ignore_ascii_case(key))
+            .unwrap_or(false)
+    });
+
+    match existing {
+        Some(line_index) => {
+            if overwrite {
+                lines[line_index] = format!("{key}={value}");
+            }
+        }
+        None => lines.insert(index + 1, format!("{key}={value}")),
+    }
+}
+
 fn write_config(path: &Path, port: u16) -> Result<()> {
     let password_hash = password_hash(&random_password());
+    let queue_settings = DEFAULT_QUEUE_SETTINGS
+        .iter()
+        .map(|(key, value)| format!("{key}={value}\n"))
+        .collect::<String>();
     let content = format!(
         "[LegalNotice]\n\
          Accepted=true\n\
          \n\
          [Preferences]\n\
          StartMinimized=true\n\
+         Advanced\\updateCheck=false\n\
+         \n\
+         [BitTorrent]\n\
+         {queue_settings}\
          \n\
          [WebUI]\n\
          Enabled=true\n\
@@ -408,7 +467,21 @@ fn hide_process_windows(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_with_salt, ManagedQbittorrent};
+    use std::path::PathBuf;
+
+    use super::{
+        ensure_managed_preferences, hash_with_salt, write_config,
+        ManagedQbittorrent,
+    };
+
+    fn temp_config(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "kanfanos-qbt-{name}-{}.ini",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
 
     /// 固定 salt 的期望值由 Node.js crypto.pbkdf2Sync 生成，确保和 qBittorrent
     /// 的 PBKDF2-HMAC-SHA512（100000 轮、64 字节）完全一致。
@@ -419,6 +492,65 @@ mod tests {
             hash_with_salt("kanfanos", &salt),
             "AAECAwQFBgcICQoLDA0ODw==:/m1wQxz5+YVyj3WLJHB/HLIloNKpRPPXJzzwVudakaC/p3S/YSWKJfhDN+KEZ5yq0Fz87Dig7K8erUUl+EIRDw=="
         );
+    }
+
+    #[test]
+    fn fresh_config_disables_updates_and_sets_queue_defaults() {
+        let path = temp_config("fresh");
+        write_config(&path, 12345).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        assert!(text.contains("Advanced\\updateCheck=false"));
+        assert!(text.contains("Session\\QueueingSystemEnabled=true"));
+        assert!(text.contains("Session\\MaxActiveDownloads=10"));
+        assert!(text.contains("Session\\MaxActiveUploads=5"));
+        assert!(text.contains("Session\\MaxActiveTorrents=15"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn managed_preferences_keep_user_queue_values() {
+        let path = temp_config("user-values");
+        std::fs::write(
+            &path,
+            "[Preferences]\nStartMinimized=false\n\n\
+             [BitTorrent]\nSession\\MaxActiveDownloads=4\n",
+        )
+        .unwrap();
+
+        ensure_managed_preferences(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        // 托管行为始终覆盖。
+        assert!(text.contains("StartMinimized=true"));
+        assert!(text.contains("Advanced\\updateCheck=false"));
+        // 用户显式设置过的值保留，缺失的默认值补齐。
+        assert!(text.contains("Session\\MaxActiveDownloads=4"));
+        assert!(!text.contains("Session\\MaxActiveDownloads=10"));
+        assert!(text.contains("Session\\MaxActiveUploads=5"));
+        assert!(text.contains("Session\\MaxActiveTorrents=15"));
+        assert!(text.contains("Session\\QueueingSystemEnabled=true"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn managed_preferences_do_not_duplicate_keys() {
+        let path = temp_config("duplicates");
+        std::fs::write(&path, "[Preferences]\n\n[BitTorrent]\n").unwrap();
+
+        ensure_managed_preferences(&path).unwrap();
+        ensure_managed_preferences(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        assert_eq!(text.matches("Advanced\\updateCheck=").count(), 1);
+        assert_eq!(text.matches("Session\\MaxActiveDownloads=").count(), 1);
+        assert_eq!(text.matches("Session\\MaxActiveUploads=").count(), 1);
+        assert_eq!(text.matches("Session\\MaxActiveTorrents=").count(), 1);
+        assert_eq!(text.matches("StartMinimized=").count(), 1);
+
+        let _ = std::fs::remove_file(path);
     }
 
     /// 真实启动一次 sidecar，验证配置生成、端口分配和退出清理。
@@ -472,6 +604,11 @@ mod tests {
             preferences["save_path"].as_str(),
             save_dir.to_str()
         );
+
+        // 内置实例的默认队列并发数来自托管配置。
+        assert_eq!(preferences["max_active_downloads"].as_i64(), Some(10));
+        assert_eq!(preferences["max_active_uploads"].as_i64(), Some(5));
+        assert_eq!(preferences["max_active_torrents"].as_i64(), Some(15));
 
         tokio::task::spawn_blocking(move || manager.stop())
             .await

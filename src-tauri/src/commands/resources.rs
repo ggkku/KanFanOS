@@ -29,7 +29,25 @@ pub struct QbittorrentConfig {
     pub password: String,
     pub save_path: Option<String>,
     pub advanced: bool,
+    /// 随安装包分发的 qBittorrent 版本，设置页用来显示内置版本。
+    pub bundled_version: String,
 }
+
+/// 内置 qBittorrent 的更新检查结果。只负责检查和跳转，不自动替换 sidecar。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QbittorrentUpdate {
+    pub current: String,
+    pub latest: Option<String>,
+    pub available: bool,
+    pub download_url: String,
+}
+
+const QBT_VERSIONS_URLS: [&str; 2] = [
+    "https://www.qbittorrent.org/versions.json",
+    "https://qbittorrent.github.io/qBittorrent-website/versions.json",
+];
+const QBT_DOWNLOAD_URL: &str = "https://www.qbittorrent.org/download";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -707,6 +725,8 @@ pub fn get_qbittorrent_config(state: State<'_, AppState>) -> Result<QbittorrentC
         password: config.password,
         save_path: config.save_path,
         advanced: config.advanced,
+        bundled_version: crate::qbittorrent::managed::BUNDLED_VERSION
+            .to_string(),
     })
 }
 
@@ -763,6 +783,8 @@ pub fn set_qbittorrent_advanced(
         password: config.password,
         save_path: config.save_path,
         advanced: config.advanced,
+        bundled_version: crate::qbittorrent::managed::BUNDLED_VERSION
+            .to_string(),
     })
 }
 
@@ -833,6 +855,114 @@ pub async fn qbittorrent_test(
         .map_err(to_message)?;
 
     Ok(QbittorrentStatus { version })
+}
+
+/// 检查内置 qBittorrent 是否有新版本。
+///
+/// 读取 qBittorrent 官网的 `versions.json`（与 qBittorrent 自带的更新检查
+/// 使用同一份数据），只返回版本信息和下载页地址，不会替换 sidecar。
+#[tauri::command]
+pub async fn qbittorrent_check_update() -> Result<QbittorrentUpdate, String> {
+    let current = crate::qbittorrent::managed::BUNDLED_VERSION.to_string();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        // qBittorrent 自己的更新检查也伪装成普通浏览器访问这份数据。
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+             AppleWebKit/537.36 (KHTML, like Gecko) \
+             Chrome/120.0 Safari/537.36",
+        )
+        .build()
+        .map_err(|error| format!("无法创建网络客户端：{error}"))?;
+
+    let mut latest: Option<String> = None;
+    let mut last_error: Option<String> = None;
+
+    for url in QBT_VERSIONS_URLS {
+        let response = match client.get(url).send().await {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response) => {
+                last_error = Some(format!("{url} 返回 HTTP {}", response.status()));
+                continue;
+            }
+            Err(error) => {
+                last_error = Some(format!("{url}: {error}"));
+                continue;
+            }
+        };
+
+        match response.json::<serde_json::Value>().await {
+            Ok(json) => {
+                let version = json
+                    .get("win")
+                    .and_then(|win| win.get("version"))
+                    .and_then(|version| version.as_str())
+                    .map(str::to_string);
+
+                match version {
+                    Some(version)
+                        if latest.as_deref().is_none_or(|known| {
+                            version_is_newer(&version, known)
+                        }) =>
+                    {
+                        latest = Some(version);
+                    }
+                    Some(_) => {}
+                    None => last_error = Some(format!("{url} 中没有 win.version")),
+                }
+            }
+            Err(error) => last_error = Some(format!("{url}: {error}")),
+        }
+    }
+
+    let Some(latest) = latest else {
+        return Err(format!(
+            "获取 qBittorrent 版本信息失败：{}",
+            last_error.unwrap_or_else(|| "网络不可用".to_string())
+        ));
+    };
+
+    Ok(QbittorrentUpdate {
+        available: version_is_newer(&latest, &current),
+        current,
+        latest: Some(latest),
+        download_url: QBT_DOWNLOAD_URL.to_string(),
+    })
+}
+
+/// 解析 `5.3.0` 这类版本号，忽略前缀、后缀和多余分段。
+fn version_parts(value: &str) -> Option<(u64, u64, u64, u64)> {
+    let trimmed = value
+        .trim()
+        .trim_start_matches(|ch: char| ch == 'v' || ch == 'V');
+    let core = trimmed
+        .split(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .next()
+        .unwrap_or_default();
+    if core.is_empty() {
+        return None;
+    }
+
+    let mut parts = [0u64; 4];
+    let mut count = 0;
+    for (index, part) in core
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .take(4)
+        .enumerate()
+    {
+        parts[index] = part.parse().ok()?;
+        count += 1;
+    }
+
+    (count > 0).then_some((parts[0], parts[1], parts[2], parts[3]))
+}
+
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    match (version_parts(candidate), version_parts(current)) {
+        (Some(candidate), Some(current)) => candidate > current,
+        _ => false,
+    }
 }
 
 /// 启动或停止当前下载目录里的一个任务。
@@ -1055,4 +1185,25 @@ pub(crate) async fn resolve_endpoint(
 
 fn to_message(error: anyhow::Error) -> String {
     format!("{error:#}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_is_newer;
+
+    #[test]
+    fn compares_qbittorrent_versions() {
+        assert!(version_is_newer("5.3.1", "5.3.0"));
+        assert!(version_is_newer("5.4", "5.3.9"));
+        assert!(version_is_newer("v5.10.0", "5.9.9"));
+        assert!(!version_is_newer("5.3.0", "5.3.0"));
+        assert!(!version_is_newer("5.2.9", "5.3.0"));
+    }
+
+    #[test]
+    fn ignores_unparsable_versions() {
+        assert!(!version_is_newer("", "5.3.0"));
+        assert!(!version_is_newer("latest", "5.3.0"));
+        assert!(!version_is_newer("5.3.0", ""));
+    }
 }

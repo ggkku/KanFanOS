@@ -86,7 +86,7 @@ pnpm sidecars
 安装包输出：
 
 ```text
-src-tauri/target/release/bundle/nsis/KanFanOS_1.3.8_x64-setup.exe
+src-tauri/target/release/bundle/nsis/KanFanOS_1.3.9_x64-setup.exe
 ```
 
 > 内置 mpv、FFmpeg 和 qBittorrent 后安装包约 200 MB；MSI 打包需要下载 WiX，网络受限时可能失败，可只用 NSIS。
@@ -419,6 +419,14 @@ KanFanOS 读取一个番剧根目录，支持三种结构：
 - 设置页新增「后台进度条」开关，可关闭扫描与缩略图/元数据处理的底部进度条
 - 设置页「版本」改为从应用配置读取，不再固定显示 1.3.4
 - 版本号提升到 1.3.8
+
+**第 30 步：1.3.9 qBittorrent 更新入口与默认队列**
+
+- 关闭内置 qBittorrent 自带的程序更新检查：它只会在隐藏的 GUI 里弹确认框；托管配置每次启动都会写 `Advanced\updateCheck=false`
+- 设置页新增「qB 更新」入口：显示内置版本，手动检查官网 `versions.json`，发现新版本时提供「前往下载」
+- 内置 qBittorrent 默认队列改为同时下载 10、同时上传 5、总活动 15；已有配置只补缺失键，不覆盖用户改过的值
+- 内置 qBittorrent 版本保持 5.3.0
+- 版本号提升到 1.3.9
 
 ## 已知限制
 

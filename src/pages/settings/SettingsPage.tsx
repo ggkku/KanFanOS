@@ -7,6 +7,7 @@ import {
   ArrowUpDown,
   Clapperboard,
   Database,
+  Download,
   FolderCog,
   FolderOpen,
   HardDrive,
@@ -21,12 +22,15 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { ask } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { SelectMenu } from "../../components/common/SelectMenu";
 import gunKucharLogo from "../../../GunKuchar Present icon.png";
 import {
+  checkQbittorrentUpdate,
   getQbittorrentConfig,
   setQbittorrentAdvanced,
 } from "../../api/resources";
+import type { QbittorrentUpdate } from "../../api/resources";
 import {
   beginExit,
   cleanupInvalidSeries,
@@ -151,6 +155,10 @@ export function SettingsPage({
   const [error, setError] = useState<string | null>(null);
   const [quitting, setQuitting] = useState(false);
   const [qbAdvanced, setQbAdvanced] = useState(false);
+  const [qbBundledVersion, setQbBundledVersion] = useState<string | null>(null);
+  const [qbUpdate, setQbUpdate] = useState<QbittorrentUpdate | null>(null);
+  const [qbUpdateChecking, setQbUpdateChecking] = useState(false);
+  const [qbUpdateError, setQbUpdateError] = useState<string | null>(null);
   // 版本号从 Tauri 配置读取，避免每次发版都要改硬编码字符串。
   const [appVersion, setAppVersion] = useState<string | null>(null);
 
@@ -172,7 +180,9 @@ export function SettingsPage({
     let disposed = false;
     void getQbittorrentConfig()
       .then((config) => {
-        if (!disposed) setQbAdvanced(config.advanced);
+        if (disposed) return;
+        setQbAdvanced(config.advanced);
+        setQbBundledVersion(config.bundledVersion);
       })
       .catch(() => {
         // 读取失败时保持隐藏，资源页仍可用默认内置实例。
@@ -276,6 +286,30 @@ export function SettingsPage({
     try {
       const next = await setQbittorrentAdvanced(!qbAdvanced);
       setQbAdvanced(next.advanced);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const checkQbUpdate = async () => {
+    if (qbUpdateChecking) return;
+    setQbUpdateChecking(true);
+    setQbUpdateError(null);
+    setQbUpdate(null);
+
+    try {
+      setQbUpdate(await checkQbittorrentUpdate());
+    } catch (err) {
+      setQbUpdateError(errorMessage(err));
+    } finally {
+      setQbUpdateChecking(false);
+    }
+  };
+
+  const openQbDownloadPage = async () => {
+    if (!qbUpdate) return;
+    try {
+      await openUrl(qbUpdate.downloadUrl);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -592,6 +626,43 @@ export function SettingsPage({
             className={actionButton}
           >
             {qbAdvanced ? "隐藏" : "显示"}
+          </button>
+        </div>
+
+        <div className="flex items-center gap-4 border-b border-neutral-800/70 px-5 py-3.5">
+          <Download size={16} className="shrink-0 text-neutral-500" />
+          <div className="w-20 shrink-0 text-xs text-neutral-500">
+            qB 更新
+          </div>
+          <div
+            className={`min-w-0 flex-1 text-[11px] leading-relaxed ${
+              qbUpdateError ? "text-amber-300" : "text-neutral-300"
+            }`}
+          >
+            {qbUpdateError
+              ? `检查失败：${qbUpdateError}`
+              : qbUpdate
+                ? qbUpdate.available
+                  ? `内置 ${qbUpdate.current} · 发现新版本 ${qbUpdate.latest}`
+                  : `内置 ${qbUpdate.current} · 已是最新版本`
+                : `内置 ${qbBundledVersion ?? "…"} · 自动更新已关闭，需要时手动检查`}
+          </div>
+          {qbUpdate?.available && (
+            <button
+              type="button"
+              onClick={() => void openQbDownloadPage()}
+              className={actionButton}
+            >
+              前往下载
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void checkQbUpdate()}
+            disabled={qbUpdateChecking}
+            className={actionButton}
+          >
+            {qbUpdateChecking ? "检查中…" : "检查更新"}
           </button>
         </div>
 

@@ -250,6 +250,7 @@ export function ResourcesPage() {
     password: "",
     savePath: null,
     advanced: false,
+    bundledVersion: "",
   });
   const [qbVersion, setQbVersion] = useState<string | null>(
     sessionCache.qbVersion,

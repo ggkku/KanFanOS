@@ -99,6 +99,20 @@ export interface QbittorrentConfig {
   password: string;
   savePath: string | null;
   advanced: boolean;
+  /** 随安装包分发的 qBittorrent 版本。 */
+  bundledVersion: string;
+}
+
+/** 内置 qBittorrent 的更新检查结果。 */
+export interface QbittorrentUpdate {
+  current: string;
+  latest: string | null;
+  available: boolean;
+  downloadUrl: string;
+}
+
+export function checkQbittorrentUpdate(): Promise<QbittorrentUpdate> {
+  return invoke<QbittorrentUpdate>("qbittorrent_check_update");
 }
 
 export interface QbittorrentPreferences {

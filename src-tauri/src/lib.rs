@@ -317,6 +317,7 @@ pub fn run() {
             commands::resources::get_qbittorrent_preferences,
             commands::resources::set_qbittorrent_save_path,
             commands::resources::qbittorrent_test,
+            commands::resources::qbittorrent_check_update,
             commands::resources::qbittorrent_webui_url,
             commands::resources::qbittorrent_set_torrent_running,
             commands::resources::qbittorrent_list_torrents,
