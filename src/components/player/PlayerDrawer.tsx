@@ -593,6 +593,9 @@ export function PlayerDrawer({
     setSeekPreviewHover(null);
     previewHoverRef.current = null;
     nativePreviewKeyRef.current = null;
+    // 换集时如果鼠标还停在进度条上，原生预览窗口不会收到 pointerleave，
+    // 必须主动隐藏，否则置顶预览会一直停在画面上。
+    void hidePlayerPreview().catch(() => {});
     previewRequestRef.current += 1;
     if (previewTimerRef.current !== undefined) {
       window.clearTimeout(previewTimerRef.current);
@@ -1202,6 +1205,25 @@ export function PlayerDrawer({
     hideNativeSeekPreview();
     setSeekPreviewHover(null);
   };
+
+  // 窗口失焦、隐藏或尺寸/分辨率变化时，鼠标可能不会再触发 pointerleave，
+  // 主动收起预览，避免置顶预览窗口残留或被留在旧坐标上。
+  useEffect(() => {
+    const hide = () => hideSeekPreview();
+    const handleVisibility = () => {
+      if (document.hidden) hide();
+    };
+    window.addEventListener("blur", hide);
+    window.addEventListener("resize", hide);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("blur", hide);
+      window.removeEventListener("resize", hide);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+    // hideSeekPreview 只读写 ref 和 setState，闭包不会过期。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const closeMenus = () => {
     setSubtitleMenuOpen(false);
@@ -2162,8 +2184,16 @@ export function PlayerDrawer({
         seekPreviewHover &&
         createPortal(
           <div
-            className="pointer-events-none fixed bottom-3 z-[90] w-32"
-            style={{ left: seekPreviewHover.left }}
+            className="pointer-events-none fixed z-[90] w-32"
+            style={{
+              left: seekPreviewHover.left,
+              // 原生预览窗口不可用时的兜底：放在进度条正下方、靠近鼠标，
+              // 不再固定贴到主窗口最底部。
+              top: Math.min(
+                Math.max(8, window.innerHeight - 120),
+                seekPreviewHover.screenY + 156,
+              ),
+            }}
           >
             <div className="flex aspect-video w-full items-center justify-center overflow-hidden rounded-lg border border-neutral-700 bg-neutral-950 shadow-2xl">
               {seekPreviewHover.image ? (

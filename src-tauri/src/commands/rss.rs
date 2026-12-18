@@ -440,18 +440,17 @@ pub fn rss_update_follow(
     if title.trim().is_empty() {
         return Err("番剧名不能为空".to_string());
     }
-    if state
+    let existing = state
         .db
         .get_rss_follow(follow_id)
         .map_err(to_message)?
-        .is_none()
-    {
-        return Err("追番不存在".to_string());
-    }
+        .ok_or_else(|| "追番不存在".to_string())?;
     let aliases = rss::split_aliases(&aliases);
     let preferred_groups = rss::split_aliases(preferred_groups.as_deref().unwrap_or_default());
     let subtitle_packaging = subtitle_packaging.unwrap_or_default().trim().to_string();
     let save_path = normalize_save_path(save_path.as_deref()).map_err(to_message)?;
+    let next_status = status.as_deref().unwrap_or("active");
+    let now = now_ms();
     state
         .db
         .update_rss_follow(
@@ -463,10 +462,21 @@ pub fn rss_update_follow(
             resolution.as_deref().unwrap_or("1080p"),
             save_path.as_deref(),
             auto_download,
-            status.as_deref().unwrap_or("active"),
-            now_ms(),
+            next_status,
+            now,
         )
-        .map_err(to_message)
+        .map_err(to_message)?;
+    // 从「不自动下载/已暂停」重新开始跟踪时重置基线：暂停期间积压的旧集按历史处理，
+    // 不会一恢复就全部补下；之后新发布的乱序/补发集仍能正常补下。
+    let was_tracking = existing.auto_download && existing.status == "active";
+    let is_tracking = auto_download && next_status == "active";
+    if !was_tracking && is_tracking {
+        state
+            .db
+            .set_rss_follow_baseline(follow_id, now)
+            .map_err(to_message)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -639,9 +649,17 @@ fn queued_state(
     (versions, groups)
 }
 
+/// 条目是否属于追番基线之后发布的新内容。
+/// 旧条目（订阅前的历史集）没有可靠发布时间，一律不算。
+fn is_after_baseline(item: &RssMatch, baseline_at: i64) -> bool {
+    item.published_at > 0 && item.published_at >= baseline_at
+}
+
 /// 选出本轮要下载的一条匹配。
 ///
 /// - 新集数：集数大于 `last_episode`；
+/// - 乱序/补发的低集数：未入队过、小于 `last_episode`，且是追番基线之后发布的条目
+///   （例如先出了 58，随后才补发 57；历史旧集不算）；
 /// - 同集新版本：该集已经入队过，版本号更高，且（有组信息时）来自同一字幕组。
 ///
 /// 多集同时可用时优先下载集数更大的；同一集再比版本、置信度和发布时间。
@@ -651,6 +669,7 @@ fn select_latest_candidate<'a>(
     limited_groups: &[String],
     subtitle_packaging: &str,
     last_episode: i64,
+    baseline_at: i64,
     queued_titles: &[(i64, String)],
 ) -> Option<&'a RssMatch> {
     let (queued_versions, queued_groups) = queued_state(queued_titles);
@@ -673,7 +692,9 @@ fn select_latest_candidate<'a>(
 
             // 同集新版本：必须有入队记录，版本更高。
             let Some(&queued_version) = queued_versions.get(&episode) else {
-                return false;
+                // 没入队过的更低集数：只接受基线之后发布的补发集，
+                // 不把订阅前的历史集或暂停期间积压的旧集补下来。
+                return episode < last_episode && is_after_baseline(item, baseline_at);
             };
             if rss::release_version(&item.entry_title) <= queued_version {
                 return false;
@@ -730,6 +751,7 @@ async fn auto_download_latest(app: &AppHandle) -> usize {
             &follow.preferred_groups,
             &follow.subtitle_packaging,
             last,
+            follow.baseline_at,
             &queued_titles,
         ) else {
             continue;
@@ -738,8 +760,9 @@ async fn auto_download_latest(app: &AppHandle) -> usize {
 
         match queue_download(app, candidate, &follow, true).await {
             Ok(()) => {
-                // 旧集从待确认里清掉，但同集更高版本的候选要留着，
-                // 下一轮刷新继续下载（例如先下了 07，再补 06v2）。
+                // 旧集从待确认里清掉，但同集更高版本的候选、以及基线之后发布的
+                // 乱序/补发低集数要留着，下一轮刷新继续下载（例如先下了 07，
+                // 再补 06v2；或者先出了 58，随后才补发 57）。
                 let (queued_versions, _) = queued_state(&queued_titles);
                 for item in pending.iter().filter(|item| {
                     item.id != candidate.id
@@ -751,7 +774,7 @@ async fn auto_download_latest(app: &AppHandle) -> usize {
                         .is_some_and(|queued| {
                             rss::release_version(&item.entry_title) > *queued
                         });
-                    if keep_upgrade {
+                    if keep_upgrade || is_after_baseline(item, follow.baseline_at) {
                         continue;
                     }
                     let _ = state
@@ -889,17 +912,17 @@ mod tests {
         let pending = vec![ani, black];
 
         assert_eq!(
-            select_latest_candidate(&pending, &[], "", 3, &[]).map(|item| item.id),
+            select_latest_candidate(&pending, &[], "", 3, 0, &[]).map(|item| item.id),
             Some(1)
         );
         assert_eq!(
-            select_latest_candidate(&pending, &["黒ネズミたち".to_string()], "", 3, &[])
+            select_latest_candidate(&pending, &["黒ネズミたち".to_string()], "", 3, 0, &[])
                 .map(|item| item.id),
             Some(2)
         );
         // 限定组没有这一集时保持等待，不回退到其它组。
         assert_eq!(
-            select_latest_candidate(&pending, &["不存在的组".to_string()], "", 3, &[])
+            select_latest_candidate(&pending, &["不存在的组".to_string()], "", 3, 0, &[])
                 .map(|item| item.id),
             None
         );
@@ -912,7 +935,7 @@ mod tests {
         let pending = vec![ani, black];
 
         assert_eq!(
-            select_latest_candidate(&pending, &["黒ネズミたち".to_string()], "", 2, &[])
+            select_latest_candidate(&pending, &["黒ネズミたち".to_string()], "", 2, 0, &[])
                 .map(|item| item.id),
             Some(2)
         );
@@ -924,7 +947,7 @@ mod tests {
 
         let same_group_v2 = item(1, "[ANi] 测试番 - 04v2 [1080P]", 4, 100, 2);
         assert_eq!(
-            select_latest_candidate(&[same_group_v2], &[], "", 4, &queued)
+            select_latest_candidate(&[same_group_v2], &[], "", 4, 0, &queued)
                 .map(|item| item.id),
             Some(1)
         );
@@ -932,7 +955,7 @@ mod tests {
         // 同集、同版本不会重复下载。
         let same_version = item(2, "[ANi] 测试番 - 04 [1080P]", 4, 100, 2);
         assert_eq!(
-            select_latest_candidate(&[same_version], &[], "", 4, &queued)
+            select_latest_candidate(&[same_version], &[], "", 4, 0, &queued)
                 .map(|item| item.id),
             None
         );
@@ -940,7 +963,7 @@ mod tests {
         // 不同字幕组的同集 v2 不算版本更新。
         let other_group_v2 = item(3, "[黒ネズミたち] 测试番 - 04v2 [1080P]", 4, 100, 2);
         assert_eq!(
-            select_latest_candidate(&[other_group_v2], &[], "", 4, &queued)
+            select_latest_candidate(&[other_group_v2], &[], "", 4, 0, &queued)
                 .map(|item| item.id),
             None
         );
@@ -952,6 +975,7 @@ mod tests {
                 &[],
                 "",
                 4,
+                0,
                 &[]
             )
             .map(|item| item.id),
@@ -966,8 +990,49 @@ mod tests {
         let next = item(2, "[ANi] 测试番 - 05 [1080P]", 5, 100, 3);
 
         assert_eq!(
-            select_latest_candidate(&[v2, next], &[], "", 4, &queued).map(|item| item.id),
+            select_latest_candidate(&[v2, next], &[], "", 4, 0, &queued).map(|item| item.id),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn backfills_out_of_order_episode_released_after_baseline() {
+        // 先出了 58 并已入队，稍后同一组才补发 57。
+        let late57 = item(101, "[ANi] 测试番 - 57 [1080P]", 57, 100, 200);
+        let queued = vec![(58, "[ANi] 测试番 - 58 [1080P]".to_string())];
+        assert_eq!(
+            select_latest_candidate(&[late57], &[], "", 58, 100, &queued).map(|item| item.id),
+            Some(101)
+        );
+    }
+
+    #[test]
+    fn skips_historical_episode_published_before_baseline() {
+        // 基线之前发布的历史旧集即使没入队过，也不补下。
+        let old57 = item(102, "[ANi] 测试番 - 57 [1080P]", 57, 100, 50);
+        let queued = vec![(58, "[ANi] 测试番 - 58 [1080P]".to_string())];
+        assert_eq!(
+            select_latest_candidate(&[old57], &[], "", 58, 100, &queued).map(|item| item.id),
+            None
+        );
+    }
+
+    #[test]
+    fn downloads_latest_first_then_backfills_lower_release() {
+        let late57 = item(1, "[ANi] 测试番 - 57 [1080P]", 57, 100, 200);
+        let ep58 = item(2, "[ANi] 测试番 - 58 [1080P]", 58, 100, 100);
+        let pending = vec![ep58.clone(), late57.clone()];
+
+        // 同一轮里优先下载集数更大的 58。
+        assert_eq!(
+            select_latest_candidate(&pending, &[], "", 56, 50, &[]).map(|item| item.id),
+            Some(2)
+        );
+        // 58 入队后，57 仍然可被选中补下。
+        let queued = vec![(58, "[ANi] 测试番 - 58 [1080P]".to_string())];
+        assert_eq!(
+            select_latest_candidate(&pending, &[], "", 58, 50, &queued).map(|item| item.id),
+            Some(1)
         );
     }
 
@@ -991,11 +1056,11 @@ mod tests {
         let groups = ["ANi".to_string()];
 
         assert_eq!(
-            select_latest_candidate(&pending, &groups, "简繁日内封", 3, &[]).map(|item| item.id),
+            select_latest_candidate(&pending, &groups, "简繁日内封", 3, 0, &[]).map(|item| item.id),
             Some(1)
         );
         assert_eq!(
-            select_latest_candidate(&pending, &groups, "外挂", 3, &[]).map(|item| item.id),
+            select_latest_candidate(&pending, &groups, "外挂", 3, 0, &[]).map(|item| item.id),
             None
         );
     }

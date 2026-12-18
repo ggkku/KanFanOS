@@ -36,9 +36,14 @@
     <script>
       window.setPreview = (source) => {
         if (typeof source === "string" && source) {
-          document.getElementById("image").src = source;
+          window.__pendingPreviewImage = source;
+          const image = document.getElementById("image");
+          if (image) image.src = source;
         }
       };
+      if (typeof window.__pendingPreviewImage === "string") {
+        document.getElementById("image").src = window.__pendingPreviewImage;
+      }
     </script>
   </body>
 </html>

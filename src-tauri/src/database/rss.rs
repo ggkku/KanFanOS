@@ -37,6 +37,8 @@ pub struct RssFollow {
     pub auto_download: bool,
     pub last_episode: Option<i64>,
     pub status: String,
+    /// 追番开始跟踪的时间点（毫秒）。只有这之后发布的条目才算补发的新集。
+    pub baseline_at: i64,
     pub created_at: i64,
 }
 
@@ -150,7 +152,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT f.id, f.feed_id, rf.title, f.series_id, f.title, f.aliases,
                     f.preferred_groups, f.subtitle_packaging, f.resolution,
-                    f.auto_download, f.save_path, f.last_episode, f.status, f.created_at
+                    f.auto_download, f.save_path, f.last_episode, f.status,
+                    f.created_at, f.baseline_at
                FROM rss_follows f
                JOIN rss_feeds rf ON rf.id = f.feed_id
               ORDER BY f.created_at ASC, f.id ASC",
@@ -169,7 +172,8 @@ impl Database {
             .query_row(
                 "SELECT f.id, f.feed_id, rf.title, f.series_id, f.title, f.aliases,
                         f.preferred_groups, f.subtitle_packaging, f.resolution,
-                        f.auto_download, f.save_path, f.last_episode, f.status, f.created_at
+                        f.auto_download, f.save_path, f.last_episode, f.status,
+                        f.created_at, f.baseline_at
                    FROM rss_follows f JOIN rss_feeds rf ON rf.id = f.feed_id
                   WHERE f.id = ?1",
                 [id],
@@ -198,8 +202,8 @@ impl Database {
             "INSERT INTO rss_follows
                  (feed_id, series_id, title, aliases, preferred_groups,
                   subtitle_packaging, resolution, save_path, auto_download,
-                  created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                  created_at, updated_at, baseline_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
             params![
                 feed_id,
                 series_id,
@@ -217,7 +221,8 @@ impl Database {
         Ok(conn.query_row(
             "SELECT f.id, f.feed_id, rf.title, f.series_id, f.title, f.aliases,
                     f.preferred_groups, f.subtitle_packaging, f.resolution,
-                    f.auto_download, f.save_path, f.last_episode, f.status, f.created_at
+                    f.auto_download, f.save_path, f.last_episode, f.status,
+                    f.created_at, f.baseline_at
                FROM rss_follows f JOIN rss_feeds rf ON rf.id = f.feed_id
               WHERE f.id = ?1",
             [id],
@@ -477,6 +482,14 @@ impl Database {
         )?;
         Ok(())
     }
+
+    pub fn set_rss_follow_baseline(&self, id: i64, baseline_at: i64) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE rss_follows SET baseline_at = ?2 WHERE id = ?1",
+            params![id, baseline_at],
+        )?;
+        Ok(())
+    }
 }
 
 fn map_feed(row: &rusqlite::Row<'_>) -> rusqlite::Result<RssFeed> {
@@ -514,6 +527,7 @@ fn map_follow(row: &rusqlite::Row<'_>) -> rusqlite::Result<RssFollow> {
         last_episode: row.get(11)?,
         status: row.get(12)?,
         created_at: row.get(13)?,
+        baseline_at: row.get(14)?,
     })
 }
 

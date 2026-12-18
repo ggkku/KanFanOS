@@ -152,20 +152,62 @@ pub fn ensure_preview_window(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-fn preview_position(
+/// 预览窗口的逻辑尺寸（与前端按 CSS 像素算出的偏移量对应）。
+const PREVIEW_WIDTH: f64 = 160.0;
+const PREVIEW_HEIGHT: f64 = 112.0;
+
+/// 计算预览窗口左上角的物理屏幕坐标和物理尺寸。
+///
+/// 全程使用物理像素，并且只用主窗口自己的 `inner_position` / `inner_size` /
+/// `scale_factor` 换算，最后把 `PhysicalPosition` 交给预览窗口。
+/// 不能再像之前那样先转成逻辑坐标再用预览窗口的 `set_position(LogicalPosition)`：
+/// tao 在 Windows 上会用「预览窗口自己的 scale_factor」把逻辑坐标转回物理坐标，
+/// 而预览窗口是启动时隐藏创建的，它的 DPI 可能和主窗口不一致——多显示器混合缩放、
+/// 切换系统分辨率/缩放后隐藏窗口的旧 DPI 没有刷新，或者主窗口被拖到另一个显示器时
+/// 都会出现两边缩放比不同，位置被多乘/多除一次缩放比，表现为缩略图飘到鼠标下方或上方。
+fn preview_placement(
     app: &AppHandle,
     client_x: f64,
     client_y: f64,
-) -> Result<tauri::LogicalPosition<f64>> {
+) -> Result<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
     let main = app
         .get_webview_window("main")
         .ok_or_else(|| anyhow!("找不到主窗口"))?;
-    let position = main.inner_position()?;
+    let origin = main.inner_position()?;
+    let client = main.inner_size()?;
     let scale = main.scale_factor()?;
-    Ok(tauri::LogicalPosition::new(
-        (position.x as f64 / scale + client_x).max(0.0),
-        (position.y as f64 / scale + client_y).max(0.0),
+
+    // 窗口内容按主窗口的缩放比放大，这样在高 DPI 屏上缩略图的物理大小和界面一致。
+    let width = (PREVIEW_WIDTH * scale).round().max(1.0) as u32;
+    let height = (PREVIEW_HEIGHT * scale).round().max(1.0) as u32;
+
+    let min_x = origin.x as f64;
+    let min_y = origin.y as f64;
+    // 限制在主窗口客户区内：不假设主窗口左上角就是屏幕 (0, 0)，
+    // 也不把坐标夹到 0，否则主窗口在副屏（负坐标）时会被拉回主屏。
+    let max_x = min_x + (client.width as f64 - width as f64).max(0.0);
+    let max_y = min_y + (client.height as f64 - height as f64).max(0.0);
+    let x = (origin.x as f64 + client_x * scale)
+        .clamp(min_x, max_x)
+        .round() as i32;
+    let y = (origin.y as f64 + client_y * scale)
+        .clamp(min_y, max_y)
+        .round() as i32;
+
+    Ok((
+        tauri::PhysicalPosition::new(x, y),
+        tauri::PhysicalSize::new(width, height),
     ))
+}
+
+fn preview_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
+    if let Some(window) = app.get_webview_window("player-preview") {
+        return Ok(window);
+    }
+    // 启动时创建失败或窗口被销毁时，在首次显示前补建一次。
+    ensure_preview_window(app)?;
+    app.get_webview_window("player-preview")
+        .ok_or_else(|| anyhow!("预览窗口不可用"))
 }
 
 pub fn show_preview(
@@ -174,24 +216,28 @@ pub fn show_preview(
     client_x: f64,
     client_y: f64,
 ) -> Result<()> {
-    let window = app
-        .get_webview_window("player-preview")
-        .ok_or_else(|| anyhow!("预览窗口不可用"))?;
+    let window = preview_window(app)?;
+    let (position, size) = preview_placement(app, client_x, client_y)?;
+    let image_json = serde_json::to_string(image)?;
+    // 补建的预览窗口可能还没加载完脚本，先暂存，等页面脚本执行时再取。
     let js = format!(
-        "window.setPreview({})",
-        serde_json::to_string(image)?,
+        "window.setPreview ? window.setPreview({image_json}) : (window.__pendingPreviewImage = {image_json})"
     );
     window.eval(js)?;
-    window.set_position(preview_position(app, client_x, client_y)?)?;
+    window.set_size(size)?;
+    window.set_position(position)?;
     window.show()?;
     Ok(())
 }
 
 pub fn move_preview(app: &AppHandle, client_x: f64, client_y: f64) -> Result<()> {
-    let window = app
-        .get_webview_window("player-preview")
-        .ok_or_else(|| anyhow!("预览窗口不可用"))?;
-    window.set_position(preview_position(app, client_x, client_y)?)?;
+    let window = preview_window(app)?;
+    let (position, size) = preview_placement(app, client_x, client_y)?;
+    window.set_position(position)?;
+    // 主窗口缩放比变化（换显示器、改系统缩放/分辨率）后同步预览窗口的物理大小。
+    if window.inner_size()? != size {
+        window.set_size(size)?;
+    }
     window.show()?;
     Ok(())
 }

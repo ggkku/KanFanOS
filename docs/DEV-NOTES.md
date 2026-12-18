@@ -259,6 +259,7 @@ MPV 通过 `--wid` 渲染到一个 Win32 子窗口，**永远在 WebView 之上*
 - 集数/版本解析集中到 `episode_names.rs`，RSS 匹配和文件分析共用。`version_number` 不能用 `\bv(\d+)\b`（`06v2` 里 `6` 和 `v` 都是单词字符，没有单词边界），Rust regex 又不支持后行断言，改为 `(?:^|[^a-z])v(\d+)`。解析文件名前先去掉扩展名，否则 `- 02.mkv` 的集数后面跟着 `.` 会匹配失败；`_` 也作为集数结尾分隔符（`03_Sintel.mp4`）。
 - `series_episode_issues` 只查询 `videos.kind = 'main'`（番剧配置里被选为选集的视频，自动/手动模式一样），「其它视频」不参与重复/缺集统计。重复 = 同一集多个文件；缺集只看最小～最大集数之间，首尾缺失不算。封面显示「重复 N」「缺 N 集」，悬停列出文件名/缺失集数；详情页与播放器按 `episodeNumber`、同集按 `episodeVersion` 排序。
 - 自动下载支持同集新版本：`rss_matches` 的已入队记录按集取标题（`queued_episode_titles`），解析出最高版本和字幕组；候选条件为「新集数 > last_episode」或「同集、版本更高、同字幕组」（任一侧识别不到字幕组时只看版本）。一次刷新仍只下一集，新集数优先；成功入队后只忽略非升级候选，保证 06v2 在后续刷新还能补下，旧文件不删除。
+- 乱序/补发集数（先出 58 后补 57）不再被忽略：`rss_follows.baseline_at` 记录追番开始自动跟踪的时间（迁移 016；从关闭自动下载/暂停重新开启时重置）。候选条件在原有基础上增加「未入队过、小于 `last_episode`，且条目发布时间不早于 `baseline_at`」；入队后的清理也保留这类低集数 pending，供后续刷新补下。没有发布时间的条目不会补旧集，避免把订阅前历史全部下载。
 - 播放器修正：全屏时用 `pointerenter/leave` 维护 `controlsHovered`，鼠标停在控制栏上不启动自动隐藏计时；控制栏顶部内边距 `pt-8` 恢复 `pt-4`，进度条容器改 `flex items-center` 去掉 input 继承的 24px 行高；窗口模式抽屉宽度改为 `min(880px, 76vw, max(560px, 80vh))`，视频以抽屉宽度铺满 16:9、没有左右黑边。
 
 ## 1.3.0 RSS 追番
@@ -285,7 +286,7 @@ MPV 通过 `--wid` 渲染到一个 Win32 子窗口，**永远在 WebView 之上*
 - 选番页的追番标记由 `rss_series_badges` 计算：只遍历 `status = active` 的追番，按追番保存目录（或当前「下载到」）递归找视频文件，并排除已有 `watch_history` 记录的文件；结果按关联番剧聚合，封面显示「新 N」。目录和媒体库的归属优先使用 `series_id`，其次保存目录与番剧 path 的包含关系，最后按番剧名/别名匹配。前端在档期页每 30 秒刷新一次。
 - 同名番剧检测由 `series_name_conflicts` 提供，按 `LOWER(TRIM(name))` 分组；前端在档期页和搜索结果里给每个同名封面显示「同名 N」警告，避免把追番标记或清空记录操作落到另一个同名目录。
 - 音量/静音不再写 mpv 的 volume/mute，而是通过 Core Audio `IAudioEndpointVolume` 控制 Windows 默认播放设备的主音量/静音；mpv 启动参数固定 `--volume=100 --mute=no`，避免换集时先以 100% 出声。播放器打开期间每 1.5 秒轮询系统音量，滑块拖动时 40ms 合并写入。
-- 播放器控制栏偏好写入 `localStorage`：倍速/音轨/字幕/字幕延迟/音频设备/自动连播；新一集在播放进度推进后应用，音轨和字幕按标题+语言匹配，找不到就用 mpv 默认。进度条预览通过 `player_preview_frame` 调 FFmpeg 抽取 320px JPEG data URL；前端按 5 秒分桶、220ms 防抖并缓存，后端也有 100 帧内存缓存。预览显示在隐藏创建的置顶透明 `player-preview` 窗口中，窗口只显示图像，位于进度条上方并忽略鼠标事件，因此可以覆盖在原生视频窗口上方；悬停时间不放在预览窗口里，而是用进度条上方预留空间里的 HTML 徽标随鼠标位置实时更新，抓帧未完成时也能显示时间。窗口模式点击画面不再隐藏控制栏；控制栏使用 `.player-controls` 去除鼠标聚焦 outline。
+- 播放器控制栏偏好写入 `localStorage`：倍速/音轨/字幕/字幕延迟/音频设备/自动连播；新一集在播放进度推进后应用，音轨和字幕按标题+语言匹配，找不到就用 mpv 默认。进度条预览通过 `player_preview_frame` 调 FFmpeg 抽取 320px JPEG data URL；前端按 5 秒分桶、220ms 防抖并缓存，后端也有 100 帧内存缓存。预览显示在隐藏创建的置顶透明 `player-preview` 窗口中，窗口只显示图像，位于进度条上方并忽略鼠标事件，因此可以覆盖在原生视频窗口上方；悬停时间不放在预览窗口里，而是用进度条上方预留空间里的 HTML 徽标随鼠标位置实时更新，抓帧未完成时也能显示时间。窗口模式点击画面不再隐藏控制栏；控制栏使用 `.player-controls` 去除鼠标聚焦 outline。预览窗口定位必须全程使用物理像素（主窗口 `inner_position + clientCss × main.scale_factor`），不能传 `LogicalPosition`：tao 会用预览窗口自己的 `scale_factor` 换算，而隐藏创建的预览窗口 DPI 可能与主窗口不同（多显示器混合缩放、切换分辨率或缩放后），位置会被多乘/多除一次缩放比；预览窗口物理尺寸也按主窗口缩放比同步。换集、窗口失焦/隐藏/尺寸变化时主动隐藏预览；原生预览窗口不可用时用 DOM 兜底卡片贴在进度条正下方。
 - 播放进度完成判定从 `position >= duration * 90%` 改为 `ended` 或「剩余不超过 15 秒且进度 >= 98%」；`014_fix_watch_completion.sql` 修正 90% 误标，`015_fix_watch_completion_98.sql` 按新阈值再次校正历史记录。
 - 设置页「失效番剧」：`list_invalid_series` 只返回没有有效视频且 series 目录已不存在的记录，并先校验媒体库根目录存在，避免整盘离线时批量误删；`cleanup_invalid_series` 重新计算候选并批量删除 series，视频和观看记录按外键级联删除。
 - 1.3.3 修复移动番剧目录后的同名误报：scanner 只会把旧视频标为 missing，不会删除旧 series 行；series_name_conflicts 与 series_badge_targets 现在都要求 series 至少有一个 status <> 'missing' 的视频，和选番页的可见条件一致。
