@@ -144,6 +144,11 @@ pub fn ensure_preview_window(app: &AppHandle) -> Result<()> {
     .always_on_top(true)
     .skip_taskbar(true)
     .focused(false)
+    // 预览窗口绝不能抢焦点：show() 走 tao 的 SW_SHOW 会激活窗口，
+    // 主窗口随即触发 blur，前端失焦收起逻辑再把预览隐藏，鼠标一动就
+    // 显示/隐藏循环，表现为缩略图一直闪。focusable(false) 让窗口带上
+    // WS_EX_NOACTIVATE，显示时不会再激活。
+    .focusable(false)
     .visible(false)
     .shadow(false)
     .build()
@@ -158,28 +163,43 @@ const PREVIEW_HEIGHT: f64 = 112.0;
 
 /// 计算预览窗口左上角的物理屏幕坐标和物理尺寸。
 ///
-/// 全程使用物理像素，并且只用主窗口自己的 `inner_position` / `inner_size` /
-/// `scale_factor` 换算，最后把 `PhysicalPosition` 交给预览窗口。
-/// 不能再像之前那样先转成逻辑坐标再用预览窗口的 `set_position(LogicalPosition)`：
-/// tao 在 Windows 上会用「预览窗口自己的 scale_factor」把逻辑坐标转回物理坐标，
-/// 而预览窗口是启动时隐藏创建的，它的 DPI 可能和主窗口不一致——多显示器混合缩放、
-/// 切换系统分辨率/缩放后隐藏窗口的旧 DPI 没有刷新，或者主窗口被拖到另一个显示器时
-/// 都会出现两边缩放比不同，位置被多乘/多除一次缩放比，表现为缩略图飘到鼠标下方或上方。
+/// 全程使用物理像素，并且只用主窗口自己的 `inner_position` / `inner_size`
+/// 换算，最后把 `PhysicalPosition` 交给预览窗口，不能再传 `LogicalPosition`：
+/// tao 会用「预览窗口自己的 scale_factor」把逻辑坐标转回物理坐标，而预览窗口
+/// 的 DPI 可能和主窗口不一致，位置会被多乘/多除一次缩放比。
+///
+/// CSS→物理的换算比例取自「主窗口客户区物理尺寸 / WebView2 视口 CSS 尺寸」，
+/// 而不是窗口的 `scale_factor`：切换分辨率/缩放或多显示器 DPI 变化后，WebView2
+/// 的 devicePixelRatio 可能与窗口 `scale_factor` 短暂或持续不一致，这时用
+/// scale_factor 换算会把预览算到进度条上甚至窗口底部。
 fn preview_placement(
     app: &AppHandle,
     client_x: f64,
     client_y: f64,
+    viewport_width: f64,
+    viewport_height: f64,
 ) -> Result<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)> {
     let main = app
         .get_webview_window("main")
         .ok_or_else(|| anyhow!("找不到主窗口"))?;
     let origin = main.inner_position()?;
     let client = main.inner_size()?;
-    let scale = main.scale_factor()?;
+    let window_scale = main.scale_factor()?;
 
-    // 窗口内容按主窗口的缩放比放大，这样在高 DPI 屏上缩略图的物理大小和界面一致。
-    let width = (PREVIEW_WIDTH * scale).round().max(1.0) as u32;
-    let height = (PREVIEW_HEIGHT * scale).round().max(1.0) as u32;
+    let scale_x = if viewport_width > 0.0 && client.width > 0 {
+        client.width as f64 / viewport_width
+    } else {
+        window_scale
+    };
+    let scale_y = if viewport_height > 0.0 && client.height > 0 {
+        client.height as f64 / viewport_height
+    } else {
+        window_scale
+    };
+
+    // 窗口内容按主窗口实际缩放比放大，这样在高 DPI 屏上缩略图的物理大小和界面一致。
+    let width = (PREVIEW_WIDTH * scale_x).round().max(1.0) as u32;
+    let height = (PREVIEW_HEIGHT * scale_y).round().max(1.0) as u32;
 
     let min_x = origin.x as f64;
     let min_y = origin.y as f64;
@@ -187,10 +207,10 @@ fn preview_placement(
     // 也不把坐标夹到 0，否则主窗口在副屏（负坐标）时会被拉回主屏。
     let max_x = min_x + (client.width as f64 - width as f64).max(0.0);
     let max_y = min_y + (client.height as f64 - height as f64).max(0.0);
-    let x = (origin.x as f64 + client_x * scale)
+    let x = (origin.x as f64 + client_x * scale_x)
         .clamp(min_x, max_x)
         .round() as i32;
-    let y = (origin.y as f64 + client_y * scale)
+    let y = (origin.y as f64 + client_y * scale_y)
         .clamp(min_y, max_y)
         .round() as i32;
 
@@ -198,6 +218,29 @@ fn preview_placement(
         tauri::PhysicalPosition::new(x, y),
         tauri::PhysicalSize::new(width, height),
     ))
+}
+
+/// 把预览窗口移动到目标物理坐标并同步物理尺寸。
+///
+/// 先 set_position：主窗口在另一个缩放比的显示器上时，预览窗口移过去会收到
+/// WM_DPICHANGED，tao 在该消息里会把窗口改放到系统建议的位置、并按旧缩放比
+/// 重算尺寸，所以检测到 DPI 变化后要按目标尺寸和坐标再写回一次。
+fn apply_preview_geometry(
+    window: &tauri::WebviewWindow,
+    position: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+) -> Result<()> {
+    let scale_before = window.scale_factor().unwrap_or(1.0);
+    window.set_position(position)?;
+    let scale_after = window.scale_factor().unwrap_or(scale_before);
+    let dpi_changed = (scale_after - scale_before).abs() > 1e-6;
+    if dpi_changed || window.inner_size()? != size {
+        window.set_size(size)?;
+    }
+    if dpi_changed {
+        window.set_position(position)?;
+    }
+    Ok(())
 }
 
 fn preview_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
@@ -215,36 +258,78 @@ pub fn show_preview(
     image: &str,
     client_x: f64,
     client_y: f64,
+    viewport_width: f64,
+    viewport_height: f64,
 ) -> Result<()> {
     let window = preview_window(app)?;
-    let (position, size) = preview_placement(app, client_x, client_y)?;
+    let (position, size) = preview_placement(
+        app,
+        client_x,
+        client_y,
+        viewport_width,
+        viewport_height,
+    )?;
     let image_json = serde_json::to_string(image)?;
     // 补建的预览窗口可能还没加载完脚本，先暂存，等页面脚本执行时再取。
     let js = format!(
         "window.setPreview ? window.setPreview({image_json}) : (window.__pendingPreviewImage = {image_json})"
     );
     window.eval(js)?;
-    window.set_size(size)?;
-    window.set_position(position)?;
-    window.show()?;
+    apply_preview_geometry(&window, position, size)?;
+    show_preview_window(&window)?;
     Ok(())
 }
 
-pub fn move_preview(app: &AppHandle, client_x: f64, client_y: f64) -> Result<()> {
+pub fn move_preview(
+    app: &AppHandle,
+    client_x: f64,
+    client_y: f64,
+    viewport_width: f64,
+    viewport_height: f64,
+) -> Result<()> {
     let window = preview_window(app)?;
-    let (position, size) = preview_placement(app, client_x, client_y)?;
-    window.set_position(position)?;
-    // 主窗口缩放比变化（换显示器、改系统缩放/分辨率）后同步预览窗口的物理大小。
-    if window.inner_size()? != size {
-        window.set_size(size)?;
+    let (position, size) = preview_placement(
+        app,
+        client_x,
+        client_y,
+        viewport_width,
+        viewport_height,
+    )?;
+    apply_preview_geometry(&window, position, size)?;
+    show_preview_window(&window)?;
+    Ok(())
+}
+
+/// 无激活地显示预览窗口。
+///
+/// 不能用 tao 的 `window.show()`：它在 Windows 上最终调用 `ShowWindow(SW_SHOW)`，
+/// 即使窗口带 `WS_EX_NOACTIVATE` 也会让主窗口闪一下失焦（blur → focus）。
+/// 主窗口 blur 时前端会收起预览，鼠标一动又显示，缩略图就会持续闪。
+fn show_preview_window(window: &tauri::WebviewWindow) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+    let hwnd = window.hwnd()?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
-    window.show()?;
+    Ok(())
+}
+
+/// 隐藏预览窗口。和 `show_preview_window` 配套，不走 tao 的可见性状态
+/// （tao 仍认为窗口是创建时的隐藏状态，`window.hide()` 不会真正调用隐藏）。
+fn hide_preview_window(window: &tauri::WebviewWindow) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    let hwnd = window.hwnd()?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
     Ok(())
 }
 
 pub fn hide_preview(app: &AppHandle) -> Result<()> {
     if let Some(window) = app.get_webview_window("player-preview") {
-        window.hide()?;
+        hide_preview_window(&window)?;
     }
     Ok(())
 }

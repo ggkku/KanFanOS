@@ -347,6 +347,7 @@ export function PlayerDrawer({
     left: number;
     screenX: number;
     screenY: number;
+    barTop: number;
     timeRatio: number;
     position: number;
     image: string | null;
@@ -433,11 +434,21 @@ export function PlayerDrawer({
   const latestVolumeRef = useRef(100);
   const volumeSendTimerRef = useRef<number | undefined>(undefined);
   const previewTimerRef = useRef<number | undefined>(undefined);
+  // 正在抓取的预览帧 key；一次只抓一帧，抓完自动补抓鼠标当前所在的分桶。
+  const previewFetchingRef = useRef<string | null>(null);
   const previewRequestRef = useRef(0);
   const previewCacheRef = useRef<Map<string, string>>(new Map());
   const nativePreviewKeyRef = useRef<string | null>(null);
+  // 原生预览窗口当前显示的那张图；换桶但图没变时只移动窗口，不重设 img.src。
+  const nativePreviewImageRef = useRef<string | null>(null);
+  // 换图防抖：鼠标在分桶边界抖动时，新图要持续停留一小段时间才真正切换。
+  const pendingNativeImageRef = useRef<{ image: string; key: string } | null>(
+    null,
+  );
+  const nativePreviewSwitchTimerRef = useRef<number | undefined>(undefined);
   const previewHoverRef = useRef<{
     key: string;
+    bucket: number;
     screenX: number;
     screenY: number;
     position: number;
@@ -592,7 +603,14 @@ export function PlayerDrawer({
     audioTrackProgressRef.current = null;
     setSeekPreviewHover(null);
     previewHoverRef.current = null;
+    previewFetchingRef.current = null;
     nativePreviewKeyRef.current = null;
+    nativePreviewImageRef.current = null;
+    pendingNativeImageRef.current = null;
+    if (nativePreviewSwitchTimerRef.current !== undefined) {
+      window.clearTimeout(nativePreviewSwitchTimerRef.current);
+      nativePreviewSwitchTimerRef.current = undefined;
+    }
     // 换集时如果鼠标还停在进度条上，原生预览窗口不会收到 pointerleave，
     // 必须主动隐藏，否则置顶预览会一直停在画面上。
     void hidePlayerPreview().catch(() => {});
@@ -1100,21 +1118,169 @@ export function PlayerDrawer({
     screenX: number,
     screenY: number,
     key: string,
+    immediate = false,
   ) => {
-    if (nativePreviewKeyRef.current !== key) {
-      nativePreviewKeyRef.current = key;
-      void showPlayerPreview(image, screenX, screenY)
+    const show = (source: string, x: number, y: number) => {
+      nativePreviewImageRef.current = source;
+      void showPlayerPreview(
+        source,
+        x,
+        y,
+        window.innerWidth,
+        window.innerHeight,
+      )
         .then(() => setNativePreviewReady(true))
-        .catch(() => setNativePreviewReady(false));
-    } else {
-      void movePlayerPreview(screenX, screenY).catch(() => {});
+        .catch(() => {
+          nativePreviewImageRef.current = null;
+          nativePreviewKeyRef.current = null;
+          setNativePreviewReady(false);
+        });
+    };
+    if (immediate) {
+      // 抓帧结果直接显示在当前鼠标位置：拖动过程中鼠标通常已经滑到下一个
+      // 分桶，不能因为 key 对不上就丢掉这一帧，否则缩略图会一直停在旧画面。
+      pendingNativeImageRef.current = null;
+      if (nativePreviewSwitchTimerRef.current !== undefined) {
+        window.clearTimeout(nativePreviewSwitchTimerRef.current);
+        nativePreviewSwitchTimerRef.current = undefined;
+      }
+      nativePreviewKeyRef.current = key;
+      show(image, screenX, screenY);
+      return;
     }
+    const switchImage = (pending: { image: string; key: string }) => {
+      const hover = previewHoverRef.current;
+      if (!hover || hover.key !== pending.key) return;
+      nativePreviewKeyRef.current = pending.key;
+      show(pending.image, hover.screenX, hover.screenY);
+    };
+    // 按图片内容而不是分桶 key 判断要不要换图：鼠标在 5 秒分桶边界附近
+    // 轻微抖动时会在两个相邻桶之间高频来回切换，如果每次都 show_preview
+    // 重设 img.src，缩略图就会一直闪。图没变时只移动窗口；图变了也要等
+    // 新图持续一小段时间才切换，避免边界抖动时在两帧之间来回跳。
+    if (nativePreviewImageRef.current !== image) {
+      pendingNativeImageRef.current = { image, key };
+      if (nativePreviewImageRef.current === null) {
+        // 还没显示预览，直接显示，不引入额外延迟。
+        if (nativePreviewSwitchTimerRef.current !== undefined) {
+          window.clearTimeout(nativePreviewSwitchTimerRef.current);
+          nativePreviewSwitchTimerRef.current = undefined;
+        }
+        const pending = pendingNativeImageRef.current;
+        pendingNativeImageRef.current = null;
+        if (pending) switchImage(pending);
+        return;
+      }
+      if (nativePreviewSwitchTimerRef.current === undefined) {
+        nativePreviewSwitchTimerRef.current = window.setTimeout(() => {
+          nativePreviewSwitchTimerRef.current = undefined;
+          const pending = pendingNativeImageRef.current;
+          pendingNativeImageRef.current = null;
+          if (pending) switchImage(pending);
+        }, 120);
+      }
+      // 已经显示着旧图时继续跟着鼠标走，不要先隐藏再重显。
+      void movePlayerPreview(
+        screenX,
+        screenY,
+        window.innerWidth,
+        window.innerHeight,
+      ).catch(() => {});
+      return;
+    }
+    pendingNativeImageRef.current = null;
+    if (nativePreviewSwitchTimerRef.current !== undefined) {
+      window.clearTimeout(nativePreviewSwitchTimerRef.current);
+      nativePreviewSwitchTimerRef.current = undefined;
+    }
+    nativePreviewKeyRef.current = key;
+    void movePlayerPreview(
+      screenX,
+      screenY,
+      window.innerWidth,
+      window.innerHeight,
+    ).catch(() => {});
   };
 
   const hideNativeSeekPreview = () => {
-    if (nativePreviewKeyRef.current === null) return;
+    const hasPending = pendingNativeImageRef.current !== null;
+    pendingNativeImageRef.current = null;
+    if (nativePreviewSwitchTimerRef.current !== undefined) {
+      window.clearTimeout(nativePreviewSwitchTimerRef.current);
+      nativePreviewSwitchTimerRef.current = undefined;
+    }
+    if (nativePreviewKeyRef.current === null && !hasPending) return;
     nativePreviewKeyRef.current = null;
+    // 窗口隐藏后重新显示需要重新下发图片。
+    nativePreviewImageRef.current = null;
     void hidePlayerPreview().catch(() => {});
+  };
+
+  const requestPreviewFrame = (key: string, bucket: number) => {
+    if (previewFetchingRef.current !== null) return;
+    if (previewCacheRef.current.has(key)) return;
+    previewFetchingRef.current = key;
+    const request = ++previewRequestRef.current;
+    void playerPreviewFrame(episode.id, bucket)
+      .then((image) => {
+        if (request !== previewRequestRef.current) return;
+        const cache = previewCacheRef.current;
+        cache.set(key, image);
+        if (cache.size > 120) {
+          const first = cache.keys().next().value;
+          if (first) cache.delete(first);
+        }
+        setSeekPreviewHover((current) =>
+          current?.key === key
+            ? { ...current, image, loading: false }
+            : current,
+        );
+        const hover = previewHoverRef.current;
+        if (
+          hover &&
+          (hover.key === key || !previewCacheRef.current.has(hover.key))
+        ) {
+          // 鼠标还停在进度条上：直接显示到当前悬停位置；如果鼠标已滑到另一个
+          // 已缓存分桶，交给常规的防抖切换，不强行显示这帧旧位置画面。
+          showNativeSeekPreview(
+            image,
+            hover.screenX,
+            hover.screenY,
+            hover.key,
+            true,
+          );
+        }
+      })
+      .catch(() => {
+        if (request !== previewRequestRef.current) return;
+        setSeekPreviewHover((current) =>
+          current?.key === key
+            ? { ...current, image: null, loading: false }
+            : current,
+        );
+        if (previewHoverRef.current?.key === key) {
+          hideNativeSeekPreview();
+        }
+      })
+      .finally(() => {
+        if (request !== previewRequestRef.current) {
+          if (previewFetchingRef.current === key) {
+            previewFetchingRef.current = null;
+          }
+          return;
+        }
+        previewFetchingRef.current = null;
+        // 抓帧期间鼠标滑到了另一个未缓存的分桶：立刻补抓当前位置，
+        // 拖动时缩略图也能持续跟上，而不是停在第一帧。
+        const hover = previewHoverRef.current;
+        if (
+          hover &&
+          hover.key !== key &&
+          !previewCacheRef.current.has(hover.key)
+        ) {
+          requestPreviewFrame(hover.key, hover.bucket);
+        }
+      });
   };
 
   const showSeekPreview = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -1136,12 +1302,13 @@ export function PlayerDrawer({
     const screenX = event.clientX - 80;
     const screenY = Math.max(8, rect.top - 132);
     const timeRatio = Math.min(0.94, Math.max(0.06, ratio));
-    previewHoverRef.current = { key, screenX, screenY, position };
+    previewHoverRef.current = { key, bucket, screenX, screenY, position };
     setSeekPreviewHover({
       key,
       left,
       screenX,
       screenY,
+      barTop: rect.top,
       timeRatio,
       position,
       image: cached ?? null,
@@ -1157,42 +1324,28 @@ export function PlayerDrawer({
       }
       return;
     }
-    if (nativePreviewReady) hideNativeSeekPreview();
-    if (previewTimerRef.current !== undefined) {
-      window.clearTimeout(previewTimerRef.current);
+    if (nativePreviewReady && nativePreviewKeyRef.current !== null) {
+      // 已经显示着上一条预览时不要先隐藏再重显（跨 5 秒分桶抓帧期间会闪），
+      // 让旧画面先跟着鼠标走，新帧抓完再原地换图。
+      void movePlayerPreview(
+        screenX,
+        screenY,
+        window.innerWidth,
+        window.innerHeight,
+      ).catch(() => {});
     }
-    previewTimerRef.current = window.setTimeout(() => {
-      previewTimerRef.current = undefined;
-      const request = ++previewRequestRef.current;
-      void playerPreviewFrame(episode.id, bucket)
-        .then((image) => {
-          if (request !== previewRequestRef.current) return;
-          const cache = previewCacheRef.current;
-          cache.set(key, image);
-          if (cache.size > 120) {
-            const first = cache.keys().next().value;
-            if (first) cache.delete(first);
-          }
-          setSeekPreviewHover((current) =>
-            current?.key === key
-              ? { ...current, image, loading: false }
-              : current,
-          );
-          const hover = previewHoverRef.current;
-          if (hover?.key === key) {
-            showNativeSeekPreview(image, hover.screenX, hover.screenY, key);
-          }
-        })
-        .catch(() => {
-          if (request !== previewRequestRef.current) return;
-          setSeekPreviewHover((current) =>
-            current?.key === key
-              ? { ...current, image: null, loading: false }
-              : current,
-          );
-          if (nativePreviewReady) hideNativeSeekPreview();
-        });
-    }, 220);
+    // 抓帧计时不在每次 pointermove 上重置：连续拖动时也能过 120ms 就抓
+    // 当前所在分桶；抓完一帧后由 requestPreviewFrame 自动补抓最新位置。
+    // 传入分桶 key 去重，避免鼠标停在边界抖动时反复触发抓帧。
+    if (previewTimerRef.current === undefined) {
+      previewTimerRef.current = window.setTimeout(() => {
+        previewTimerRef.current = undefined;
+        const hover = previewHoverRef.current;
+        if (!hover) return;
+        if (previewCacheRef.current.has(hover.key)) return;
+        requestPreviewFrame(hover.key, hover.bucket);
+      }, 120);
+    }
   };
 
   const hideSeekPreview = () => {
@@ -1201,6 +1354,7 @@ export function PlayerDrawer({
       previewTimerRef.current = undefined;
     }
     previewRequestRef.current += 1;
+    previewFetchingRef.current = null;
     previewHoverRef.current = null;
     hideNativeSeekPreview();
     setSeekPreviewHover(null);
@@ -2187,12 +2341,9 @@ export function PlayerDrawer({
             className="pointer-events-none fixed z-[90] w-32"
             style={{
               left: seekPreviewHover.left,
-              // 原生预览窗口不可用时的兜底：放在进度条正下方、靠近鼠标，
-              // 不再固定贴到主窗口最底部。
-              top: Math.min(
-                Math.max(8, window.innerHeight - 120),
-                seekPreviewHover.screenY + 156,
-              ),
+              // 原生预览窗口不可用时的兜底：同样放在进度条上方，
+              // 卡片高 72px（w-32 + aspect-video），底边留 8px 间距。
+              top: Math.max(8, seekPreviewHover.barTop - 80),
             }}
           >
             <div className="flex aspect-video w-full items-center justify-center overflow-hidden rounded-lg border border-neutral-700 bg-neutral-950 shadow-2xl">

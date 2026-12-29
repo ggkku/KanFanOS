@@ -34,15 +34,23 @@
       <img id="image" alt="" />
     </div>
     <script>
+      window.__currentPreviewImage = "";
       window.setPreview = (source) => {
-        if (typeof source === "string" && source) {
-          window.__pendingPreviewImage = source;
-          const image = document.getElementById("image");
-          if (image) image.src = source;
-        }
+        if (typeof source !== "string" || !source) return;
+        window.__pendingPreviewImage = source;
+        const image = document.getElementById("image");
+        if (!image || source === window.__currentPreviewImage) return;
+        // 先离屏解码新图，解码完成再替换，避免换帧时 img 短暂空白造成闪烁。
+        const preload = new Image();
+        preload.onload = () => {
+          if (window.__pendingPreviewImage !== source) return;
+          window.__currentPreviewImage = source;
+          image.src = source;
+        };
+        preload.src = source;
       };
       if (typeof window.__pendingPreviewImage === "string") {
-        document.getElementById("image").src = window.__pendingPreviewImage;
+        window.setPreview(window.__pendingPreviewImage);
       }
     </script>
   </body>

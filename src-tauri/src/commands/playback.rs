@@ -188,8 +188,18 @@ pub fn show_player_preview(
     image: String,
     client_x: f64,
     client_y: f64,
+    viewport_width: f64,
+    viewport_height: f64,
 ) -> Result<(), String> {
-    playback::show_preview(&app, &image, client_x, client_y).map_err(to_message)
+    playback::show_preview(
+        &app,
+        &image,
+        client_x,
+        client_y,
+        viewport_width,
+        viewport_height,
+    )
+    .map_err(to_message)
 }
 
 #[tauri::command]
@@ -197,8 +207,11 @@ pub fn move_player_preview(
     app: AppHandle,
     client_x: f64,
     client_y: f64,
+    viewport_width: f64,
+    viewport_height: f64,
 ) -> Result<(), String> {
-    playback::move_preview(&app, client_x, client_y).map_err(to_message)
+    playback::move_preview(&app, client_x, client_y, viewport_width, viewport_height)
+        .map_err(to_message)
 }
 
 #[tauri::command]

@@ -399,15 +399,30 @@ export function showPlayerPreview(
   image: string,
   clientX: number,
   clientY: number,
+  viewportWidth: number,
+  viewportHeight: number,
 ): Promise<void> {
-  return invoke<void>("show_player_preview", { image, clientX, clientY });
+  return invoke<void>("show_player_preview", {
+    image,
+    clientX,
+    clientY,
+    viewportWidth,
+    viewportHeight,
+  });
 }
 
 export function movePlayerPreview(
   clientX: number,
   clientY: number,
+  viewportWidth: number,
+  viewportHeight: number,
 ): Promise<void> {
-  return invoke<void>("move_player_preview", { clientX, clientY });
+  return invoke<void>("move_player_preview", {
+    clientX,
+    clientY,
+    viewportWidth,
+    viewportHeight,
+  });
 }
 
 export function hidePlayerPreview(): Promise<void> {
